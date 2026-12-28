@@ -1,0 +1,6 @@
+{
+  "name": "PORTSCAN: Guerra de Redes",
+  "description": "Juego táctico de Hundir la Flota temático de ciberseguridad con consola radar doble 10x10, 3 niveles de IA, modo Salvo, escáner Nmap 2x2 y multijugador local Pass & Play.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
