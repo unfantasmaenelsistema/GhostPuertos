@@ -1,4 +1,4 @@
-import test from 'node:test';
+import { test } from 'bun:test';
 import assert from 'node:assert/strict';
 import {
   activateIdsSensor,
@@ -15,11 +15,14 @@ import {
   getAliveAssetsCount,
   getPlacedAssetCells,
   getShotsAllowedForTurn,
+  isValidSave,
   resolveShots,
+  tickFirewall,
 } from './rules';
+import { confirmHandoff, confirmPlacement, cpuAct, createMatch, endTurn, fire, isCpuTurn, placeFirewall, placeHoneypot, scanWithNmap, setFleet, visibleLogs } from './match';
 import { computeProbabilityMap, selectAiShots } from './ai';
 import { computeAfterActionReport } from './education';
-import { DEFAULT_CONFIG, NETWORK_ASSETS, TOTAL_ASSET_CELLS } from './types';
+import { DEFAULT_CONFIG, GameConfig, GameState, NETWORK_ASSETS, PlacedAsset, TOTAL_ASSET_CELLS } from './types';
 
 function createSeededRng(seed: number): () => number {
   let s = seed >>> 0;
@@ -146,37 +149,6 @@ test('executeNmapScan counts intact enemy cells in 2x2 area without dealing dama
   assert.equal(Object.keys(p2.incomingShots).length, 0);
 });
 
-test('Firewall ACL blocks incoming shot for 2 turns without damaging asset', () => {
-  const attacker = createPlayerState('p2', 'CPU', []);
-  let defender = createPlayerState('p1', 'Tú', [
-    {
-      assetId: 'ssh' as const,
-      row: 4,
-      col: 4,
-      orientation: 'H' as const,
-      size: 2,
-      hits: 0,
-      sunk: false,
-    },
-  ]);
-  defender = deployFirewallZone(defender, 4, 4);
-  assert.equal(defender.firewallZone?.remainingTurns, 2);
-
-  const r1 = resolveShots(attacker, defender, [{ row: 4, col: 4 }]);
-  assert.equal(r1.outcomes[0].result, 'blocked');
-  assert.equal(r1.nextDefender.assets[0].hits, 0);
-  assert.equal(r1.nextDefender.stats.blockedByFirewall, 1);
-  assert.equal(r1.nextDefender.firewallZone?.remainingTurns, 1);
-
-  const r2 = resolveShots(r1.nextAttacker, r1.nextDefender, [{ row: 4, col: 5 }]);
-  assert.equal(r2.outcomes[0].result, 'blocked');
-  assert.equal(r2.nextDefender.firewallZone, null);
-
-  // After expiry, shot connects normally
-  const r3 = resolveShots(r2.nextAttacker, r2.nextDefender, [{ row: 4, col: 4 }]);
-  assert.equal(r3.outcomes[0].result, 'hit');
-});
-
 test('Honeypot intercepts enemy shot as decoy and rejects placement on own assets', () => {
   const attacker = createPlayerState('p2', 'CPU', []);
   const defender = createPlayerState('p1', 'Tú', [
@@ -249,9 +221,10 @@ test('Guided challenge evaluator and After-Action Report produce accurate output
     winner: 'p1',
     turn: 10,
     players: { p1: human, p2: enemy },
+    playerId: 'p1',
   });
-  assert.ok(report.markdown.includes('Informe Post-Incidente'));
-  assert.ok(report.efficiencyVsRandomPct > 0);
+  assert.ok(report.markdown.includes('# Informe de la partida'));
+  assert.ok(report.savedVsRandomPct! > 0);
 });
 
 test('AI target mode locks onto hit axis and APT computes non-zero probability weights', () => {
@@ -282,4 +255,102 @@ test('AI target mode locks onto hit axis and APT computes non-zero probability w
   const aptPick = selectAiShots('apt_red_team', defender, 1, false, rng);
   assert.equal(aptPick[0].row, 5);
   assert.ok(aptPick[0].col === 2 || aptPick[0].col === 5);
+});
+
+const FLEET: PlacedAsset[] = NETWORK_ASSETS.map((a, i) => ({ assetId: a.id, row: i * 2, col: 0, orientation: 'H', size: a.size, hits: 0, sunk: false }));
+
+function started(patch: Partial<GameConfig> = {}): GameState {
+  let s = createMatch({ ...DEFAULT_CONFIG, ...patch }, createSeededRng(5));
+  s = confirmPlacement(setFleet(s, FLEET));
+  if (s.config.mode === 'pvp') s = confirmHandoff(confirmPlacement(setFleet(confirmHandoff(s), FLEET)));
+  return s;
+}
+
+test('una red incompleta no puede empezar', () => {
+  const s = setFleet(createMatch(DEFAULT_CONFIG), FLEET.slice(0, 4));
+  assert.equal(confirmPlacement(s), s);
+});
+
+test('acertar repite turno y fallar lo pasa', () => {
+  const s = started({ mode: 'pvp' });
+  assert.equal(s.phase, 'playing');
+  const hit = fire(s, [{ row: 0, col: 0 }]);
+  assert.equal(hit.phase, 'playing');
+  assert.equal(hit.activePlayer, 'p1');
+  const miss = fire(hit, [{ row: 9, col: 9 }]);
+  assert.equal(miss.phase, 'turn_result');
+  assert.equal(miss.activePlayer, 'p1');
+  const next = endTurn(miss);
+  assert.equal(next.phase, 'handoff_turn');
+  assert.equal(next.activePlayer, 'p2');
+});
+
+test('no se dispara dos veces a la misma casilla ni fuera de turno', () => {
+  const hit = fire(started({ mode: 'pvp' }), [{ row: 0, col: 0 }]);
+  assert.equal(fire(hit, [{ row: 0, col: 0 }]), hit);
+  const miss = fire(hit, [{ row: 9, col: 9 }]);
+  assert.equal(fire(miss, [{ row: 9, col: 8 }]), miss);
+});
+
+test('el cortafuegos dura dos turnos del rival aunque repita por acertar', () => {
+  let s = placeFirewall(started({ mode: 'pvp' }), 0, 0);
+  s = confirmHandoff(endTurn(fire(s, [{ row: 9, col: 9 }])));
+  s = fire(s, [{ row: 2, col: 0 }]);
+  s = fire(s, [{ row: 2, col: 1 }]);
+  assert.equal(s.players.p1.firewallZone?.remainingTurns, 2);
+  s = fire(s, [{ row: 0, col: 0 }]);
+  assert.equal(s.lastOutcomes.p2?.[0].result, 'blocked');
+  assert.equal(s.players.p1.incomingShots[coordKey(0, 0)], undefined);
+  s = endTurn(s);
+  assert.equal(s.players.p1.firewallZone?.remainingTurns, 1);
+  assert.equal(tickFirewall(s.players.p1).firewallZone, null);
+});
+
+test('el registro no enseña al rival tus defensas ni tus escaneos', () => {
+  let s = placeHoneypot(started({ mode: 'pvp' }), 9, 9);
+  s = placeFirewall(s, 0, 0);
+  s = scanWithNmap(s, 0, 0);
+  const secret = (l: { text: string }) => /señuelo|cortafuegos|Nmap/.test(l.text);
+  assert.equal(visibleLogs(s, 'p1').filter(secret).length, 3);
+  assert.equal(visibleLogs(s, 'p2').filter(secret).length, 0);
+});
+
+test('un señuelo sin descubrir cuenta en el escaneo', () => {
+  const rival = deployHoneypot(createPlayerState('p2', 'B', FLEET), 9, 9)!;
+  assert.equal(executeNmapScan(createPlayerState('p1', 'A', FLEET), rival, 8, 8, 1).scan.detectedCells, 1);
+});
+
+test('una partida guardada se valida antes de abrirla', () => {
+  const s = started();
+  assert.equal(isValidSave(JSON.parse(JSON.stringify(s))), true);
+  for (const harm of [
+    (x: any) => delete x.players.p1.assets,
+    (x: any) => (x.phase = 'otra'),
+    (x: any) => (x.players.p2.assets[0].row = 40),
+    (x: any) => (x.players.p1.incomingShots['0,0'] = 'raro'),
+    (x: any) => (x.config.difficulty = 'nada'),
+    (x: any) => (x.players.p1.assets[1] = { ...x.players.p1.assets[0], assetId: 'sql', size: 4 }),
+  ]) {
+    const copy = JSON.parse(JSON.stringify(s));
+    harm(copy);
+    assert.equal(isValidSave(copy), false);
+  }
+  assert.equal(isValidSave(null), false);
+});
+
+test('todas las partidas contra la CPU terminan, en cualquier nivel y modo', () => {
+  const rng = createSeededRng(77);
+  for (const difficulty of ['script_kiddie', 'soc_analyst', 'apt_red_team'] as const)
+    for (const fireVariant of ['classic', 'salvo'] as const)
+      for (const allowAdjacent of [false, true])
+        for (let i = 0; i < 12; i++) {
+          let s = confirmPlacement(setFleet(createMatch({ ...DEFAULT_CONFIG, difficulty, fireVariant, allowAdjacent }, rng), generateRandomFleet(allowAdjacent, rng)));
+          let steps = 0;
+          while (s.phase !== 'gameover') {
+            const before = s;
+            s = isCpuTurn(s) ? cpuAct(s, rng) : fire(s, selectAiShots('soc_analyst', s.players.p2, getShotsAllowedForTurn(s.config, s.players.p1, s.players.p2), allowAdjacent, rng));
+            assert.notEqual(s, before);
+            assert.ok(++steps < 250);
+          }
+        }
 });

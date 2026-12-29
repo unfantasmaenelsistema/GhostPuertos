@@ -14,7 +14,7 @@ import {
   PlayerState,
   PlayerStats,
   ROW_LABELS,
-  SavedGameState,
+  GameState,
   ShotOutcome,
   STORAGE_KEY_SAVE,
 } from './types';
@@ -36,7 +36,7 @@ export function isInBounds(row: number, col: number): boolean {
 export function getAssetDefinition(assetId: AssetId): AssetDefinition {
   const def = NETWORK_ASSETS.find((a) => a.id === assetId);
   if (!def) {
-    throw new Error(`Unknown assetId: ${assetId}`);
+    throw new Error(`Activo desconocido: ${assetId}`);
   }
   return def;
 }
@@ -226,7 +226,7 @@ export function createPlayerState(id: PlayerId, label: string, assets: PlacedAss
     honeypot: null,
     ids: {
       active: false,
-      alertsTriggered: 0,
+      alertAssetId: null,
     },
     stats: createEmptyStats(),
   };
@@ -368,7 +368,7 @@ export function resolveShots(
         const nearby = findNearbyAssetForIds(nextDefenderAssets, target.row, target.col);
         if (nearby) {
           const def = getAssetDefinition(nearby.assetId);
-          nextIds.alertsTriggered += 1;
+          nextIds.alertAssetId = nearby.assetId;
           nextDefenderStats.idsAlerts += 1;
           idsAlertAsset = {
             assetId: nearby.assetId,
@@ -428,15 +428,6 @@ export function resolveShots(
     }
   }
 
-  // Decrement active Firewall ACL duration after absorbing this turn's shots
-  let nextFirewall = defender.firewallZone ? { ...defender.firewallZone } : null;
-  if (nextFirewall && nextFirewall.remainingTurns > 0) {
-    nextFirewall.remainingTurns -= 1;
-    if (nextFirewall.remainingTurns <= 0) {
-      nextFirewall = null;
-    }
-  }
-
   const allDefeated = nextDefenderAssets.length > 0 && nextDefenderAssets.every((a) => a.sunk);
 
   return {
@@ -448,7 +439,6 @@ export function resolveShots(
       ...defender,
       assets: nextDefenderAssets,
       incomingShots: nextIncoming,
-      firewallZone: nextFirewall,
       honeypot: nextHoneypot,
       ids: nextIds,
       stats: nextDefenderStats,
@@ -481,14 +471,16 @@ export function executeNmapScan(
       const r = origin.row + dr;
       const c = origin.col + dc;
       const asset = findAssetAtCell(defender.assets, r, c);
-      if (asset && !asset.sunk) {
+      // Un señuelo parece un servicio más: el escaneo también lo cuenta
+      const decoy = defender.honeypot && !defender.honeypot.triggered && defender.honeypot.row === r && defender.honeypot.col === c;
+      if ((asset && !asset.sunk) || decoy) {
         detectedCells += 1;
       }
     }
   }
 
   const scan: NmapScanResult = {
-    id: `nmap-${turn}-${Date.now()}`,
+    id: `nmap-${turn}-${attacker.nmapScans.length}`,
     row: origin.row,
     col: origin.col,
     detectedCells,
@@ -558,7 +550,7 @@ export function activateIdsSensor(player: PlayerState): PlayerState {
     ...player,
     ids: {
       active: true,
-      alertsTriggered: 0,
+      alertAssetId: null,
     },
     stats: {
       ...player.stats,
@@ -618,44 +610,63 @@ export function formatNmapRange(row: number, col: number): string {
   return `${formatCoord(row, col)}:${formatCoord(row + 1, col + 1)}`;
 }
 
-export function saveGameToStorage(state: SavedGameState): void {
+/** Pasa un turno completo del rival sobre la zona protegida */
+export function tickFirewall(player: PlayerState): PlayerState {
+  if (!player.firewallZone) return player;
+  const remainingTurns = player.firewallZone.remainingTurns - 1;
+  return { ...player, firewallZone: remainingTurns > 0 ? { ...player.firewallZone, remainingTurns } : null };
+}
+
+const PHASES = ['placement', 'handoff_placement', 'playing', 'turn_result', 'handoff_turn'];
+const isPlayerId = (v: unknown): v is PlayerId => v === 'p1' || v === 'p2';
+
+/** Comprueba que una partida guardada se puede abrir; una dañada se ignora en vez de dejar la pantalla en blanco */
+export function isValidSave(s: GameState | null): s is GameState {
   try {
-    if (typeof window === 'undefined' || !window.localStorage) return;
-    window.localStorage.setItem(STORAGE_KEY_SAVE, JSON.stringify(state));
+    if (!s || s.version !== 3 || !PHASES.includes(s.phase)) return false;
+    const c = s.config;
+    if (!['cpu', 'pvp'].includes(c.mode) || !['classic', 'salvo'].includes(c.fireVariant)) return false;
+    if (!['script_kiddie', 'soc_analyst', 'apt_red_team'].includes(c.difficulty)) return false;
+    if (c.challengeId && !getChallengeById(c.challengeId)) return false;
+    if (!isPlayerId(s.activePlayer) || !isPlayerId(s.placementPlayer) || !Number.isInteger(s.turn)) return false;
+    if (!Array.isArray(s.logs) || !Number.isInteger(s.nextLogId) || typeof s.lastOutcomes !== 'object') return false;
+    const inCombat = s.phase !== 'placement' && s.phase !== 'handoff_placement';
+    return (['p1', 'p2'] as const).every((id) => {
+      const p = s.players[id];
+      const cells = p.assets.flatMap((a) => getAssetCells(a.row, a.col, getAssetDefinition(a.assetId).size, a.orientation));
+      return (
+        p.id === id &&
+        typeof p.label === 'string' &&
+        (!inCombat || p.assets.length === NETWORK_ASSETS.length) &&
+        p.assets.every((a) => a.size === getAssetDefinition(a.assetId).size && Number.isInteger(a.hits)) &&
+        cells.every((x) => isInBounds(x.row, x.col)) &&
+        new Set(cells.map((x) => coordKey(x.row, x.col))).size === cells.length &&
+        Object.values(p.incomingShots).every((v) => ['miss', 'hit', 'sunk', 'decoy'].includes(v)) &&
+        Array.isArray(p.nmapScans) &&
+        typeof p.ids.active === 'boolean' &&
+        Number.isInteger(p.stats.shotsFired)
+      );
+    });
   } catch {
-    // Ignore storage quota or private mode failures
+    return false;
   }
 }
 
-export function loadGameFromStorage(): SavedGameState | null {
+/** Guarda la partida en curso; al terminar, la borra */
+export function saveGame(state: GameState): void {
   try {
-    if (typeof window === 'undefined' || !window.localStorage) return null;
-    const raw = window.localStorage.getItem(STORAGE_KEY_SAVE);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as SavedGameState;
-    if (
-      !parsed ||
-      parsed.version !== 2 ||
-      !parsed.config ||
-      !parsed.players ||
-      !parsed.players.p1 ||
-      !parsed.players.p2 ||
-      parsed.phase === 'title' ||
-      parsed.phase === 'gameover'
-    ) {
-      return null;
-    }
-    return parsed;
+    if (state.phase === 'gameover') window.localStorage.removeItem(STORAGE_KEY_SAVE);
+    else window.localStorage.setItem(STORAGE_KEY_SAVE, JSON.stringify(state));
+  } catch {
+    // Sin almacenamiento se puede jugar igual, solo que no se guarda
+  }
+}
+
+export function loadGame(): GameState | null {
+  try {
+    const parsed = JSON.parse(window.localStorage.getItem(STORAGE_KEY_SAVE) ?? 'null') as GameState | null;
+    return isValidSave(parsed) ? parsed : null;
   } catch {
     return null;
-  }
-}
-
-export function clearSavedGame(): void {
-  try {
-    if (typeof window === 'undefined' || !window.localStorage) return;
-    window.localStorage.removeItem(STORAGE_KEY_SAVE);
-  } catch {
-    // Ignore storage errors
   }
 }

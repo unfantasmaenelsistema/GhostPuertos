@@ -5,7 +5,7 @@ interface FleetStatusPanelProps {
   title: string;
   assets: PlacedAsset[];
   tone: 'cyan' | 'rose';
-  onInspectAsset?: (assetId: AssetId) => void;
+  onInspectAsset: (assetId: AssetId) => void;
 }
 
 export const FleetStatusPanel: React.FC<FleetStatusPanelProps> = ({
@@ -14,7 +14,6 @@ export const FleetStatusPanel: React.FC<FleetStatusPanelProps> = ({
   tone,
   onInspectAsset,
 }) => {
-  const activeCount = assets.filter((a) => !a.sunk).length;
   const headingColor = tone === 'cyan' ? 'text-cyan-300' : 'text-rose-300';
 
   return (
@@ -23,9 +22,6 @@ export const FleetStatusPanel: React.FC<FleetStatusPanelProps> = ({
         <h3 className={`font-display text-sm font-bold tracking-wider uppercase ${headingColor}`}>
           {title}
         </h3>
-        <span className="font-mono text-[10px] tabular-nums text-slate-400">
-          {activeCount}/{NETWORK_ASSETS.length} en línea
-        </span>
       </div>
 
       <div className="divide-y divide-slate-800/75 border-y border-slate-800/75">
@@ -44,8 +40,8 @@ export const FleetStatusPanel: React.FC<FleetStatusPanelProps> = ({
                 >
                   {def.name}
                 </div>
-                <div className="font-mono text-[10px] text-slate-500">
-                  {def.classicName} · {def.portLabel}
+                <div className="font-mono text-[11px] text-slate-400">
+                  {def.portLabel}
                 </div>
               </div>
 
@@ -74,7 +70,7 @@ export const FleetStatusPanel: React.FC<FleetStatusPanelProps> = ({
             </>
           );
 
-          return onInspectAsset ? (
+          return (
             <button
               key={def.id}
               type="button"
@@ -86,15 +82,6 @@ export const FleetStatusPanel: React.FC<FleetStatusPanelProps> = ({
             >
               {content}
             </button>
-          ) : (
-            <div
-              key={def.id}
-              className={`py-[3px] flex items-center justify-between gap-2 transition-opacity ${
-                sunk ? 'opacity-55' : 'opacity-100'
-              }`}
-            >
-              {content}
-            </div>
           );
         })}
       </div>

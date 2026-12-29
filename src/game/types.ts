@@ -12,69 +12,46 @@ export type CellState = 'empty' | 'miss' | 'hit' | 'sunk' | 'decoy';
 export type ChallengeId = 'sql_hunter' | 'no_adjacency' | 'salvo_apt';
 export type TacticalToolMode = 'none' | 'nmap' | 'honeypot' | 'firewall';
 
-export type GamePhase =
-  | 'title'
-  | 'placement'
-  | 'handoff_placement'
-  | 'playing'
-  | 'handoff_turn'
-  | 'gameover';
+/** turn_result: quien ha disparado ve el resultado antes de pasar el dispositivo */
+export type GamePhase = 'placement' | 'handoff_placement' | 'playing' | 'turn_result' | 'handoff_turn' | 'gameover';
 
 export interface AssetDefinition {
   id: AssetId;
   name: string;
-  classicName: string;
   size: number;
   portLabel: string;
-  shortCode: string;
-  description: string;
 }
 
 export const NETWORK_ASSETS: readonly AssetDefinition[] = [
   {
     id: 'datacenter',
-    name: 'Datacenter Core',
-    classicName: 'Portaaviones',
+    name: 'Centro de datos',
     size: 5,
     portLabel: '443/HTTPS',
-    shortCode: 'DC-CORE',
-    description: 'Clúster principal de cómputo y enrutamiento troncal.',
   },
   {
     id: 'sql',
     name: 'Clúster SQL',
-    classicName: 'Acorazado',
     size: 4,
     portLabel: '5432/PGSQL',
-    shortCode: 'SQL-HA',
-    description: 'Base de datos relacional crítica de alta disponibilidad.',
   },
   {
     id: 'firewall',
-    name: 'Firewall Perimetral',
-    classicName: 'Crucero',
+    name: 'Cortafuegos',
     size: 3,
-    portLabel: '8443/WAF',
-    shortCode: 'FW-EDGE',
-    description: 'Barrera de inspección profunda y filtrado de paquetes.',
+    portLabel: '8443/ADMIN',
   },
   {
     id: 'proxy',
-    name: 'Nodo Proxy / VPN',
-    classicName: 'Submarino',
+    name: 'Servidor VPN',
     size: 3,
     portLabel: '51820/WG',
-    shortCode: 'VPN-TUN',
-    description: 'Túnel cifrado sigiloso para tráfico interno.',
   },
   {
     id: 'ssh',
     name: 'Bastión SSH',
-    classicName: 'Destructor',
     size: 2,
     portLabel: '22/SSH',
-    shortCode: 'SSH-JMP',
-    description: 'Punto de salto seguro para administración remota.',
   },
 ] as const;
 
@@ -106,7 +83,7 @@ export interface NmapScanResult {
 export interface FirewallZone {
   row: number; // top-left row (0..8)
   col: number; // top-left col (0..8)
-  remainingTurns: number; // decrements after each opponent firing turn
+  remainingTurns: number; // turnos completos del rival que quedan
 }
 
 export interface DecoyTrap {
@@ -117,7 +94,8 @@ export interface DecoyTrap {
 
 export interface IdsStatus {
   active: boolean;
-  alertsTriggered: number;
+  /** Activo junto al que ha disparado el rival en su último turno */
+  alertAssetId: AssetId | null;
 }
 
 export interface PlayerStats {
@@ -168,13 +146,14 @@ export interface GameConfig {
 export type LogEntryKind = 'hit' | 'miss' | 'sunk' | 'nmap' | 'system' | 'turn' | 'defense' | 'alert';
 
 export interface ConsoleLogEntry {
-  id: string;
+  id: number;
   turn: number;
   actor: string;
   text: string;
   command?: string;
   kind: LogEntryKind;
-  timestamp: number;
+  /** Si se indica, solo esa persona puede leer la línea mientras dura la partida */
+  visibleTo?: PlayerId;
 }
 
 export interface ShotOutcome {
@@ -189,22 +168,22 @@ export interface ShotOutcome {
   idsAlertAsset?: { assetId: AssetId; assetName: string; portLabel: string };
 }
 
-export interface SavedGameState {
-  version: number;
+export type ChallengeOutcome = 'won' | 'failed';
+
+export interface GameState {
+  version: 3;
   config: GameConfig;
   phase: GamePhase;
   turn: number;
   activePlayer: PlayerId;
   placementPlayer: PlayerId;
-  nextTurnPlayer: PlayerId;
-  handoffMessage: string;
-  handoffSubtext: string;
   players: Record<PlayerId, PlayerState>;
   logs: ConsoleLogEntry[];
+  nextLogId: number;
   winner: PlayerId | null;
-  lastShotBy: Partial<Record<PlayerId, Coordinate>>;
-  challengeOutcome?: 'won' | 'failed' | null;
-  savedAt: number;
+  challengeOutcome: ChallengeOutcome | null;
+  /** Resultado de los últimos disparos de cada parte */
+  lastOutcomes: Partial<Record<PlayerId, ShotOutcome[]>>;
 }
 
 export const DEFAULT_CONFIG: GameConfig = {
@@ -218,28 +197,13 @@ export const DEFAULT_CONFIG: GameConfig = {
   challengeId: null,
 };
 
-export const AI_DIFFICULTY_META: Record<
-  AiDifficulty,
-  { label: string; shortLabel: string; description: string }
-> = {
-  script_kiddie: {
-    label: 'Script Kiddie',
-    shortLabel: 'Fácil',
-    description: 'Escaneos aleatorios sin repetir casilla.',
-  },
-  soc_analyst: {
-    label: 'Analista SOC',
-    shortLabel: 'Media',
-    description: 'Caza y destrucción con paridad de ajedrez y bloqueo de eje.',
-  },
-  apt_red_team: {
-    label: 'APT / Red Team',
-    shortLabel: 'Difícil',
-    description: 'Mapa de densidad probabilística en tiempo real + caza dirigida.',
-  },
+export const AI_DIFFICULTY_META: Record<AiDifficulty, { label: string; shortLabel: string; description: string }> = {
+  script_kiddie: { label: 'Aprendiz', shortLabel: 'Fácil', description: 'Dispara al azar, sin repetir casilla.' },
+  soc_analyst: { label: 'Analista', shortLabel: 'Media', description: 'Busca en damero y, al acertar, sigue la línea.' },
+  apt_red_team: { label: 'Equipo rojo', shortLabel: 'Difícil', description: 'Calcula en qué casilla es más probable que haya algo.' },
 };
 
-export const STORAGE_KEY_SAVE = 'portscan_saved_game_v2';
-export const STORAGE_KEY_MUTE = 'portscan_muted_v1';
-export const STORAGE_KEY_AUTO_INTEL = 'portscan_auto_intel_v1';
-export const STORAGE_KEY_SHOW_CLI = 'portscan_show_cli_v1';
+export const STORAGE_KEY_SAVE = 'ghostpuertos_save_v1';
+export const STORAGE_KEY_MUTE = 'ghostpuertos_muted_v1';
+export const STORAGE_KEY_AUTO_INTEL = 'ghostpuertos_auto_intel_v1';
+export const STORAGE_KEY_SHOW_CLI = 'ghostpuertos_show_cli_v1';

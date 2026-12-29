@@ -190,3 +190,13 @@
 .soc-scroll::-webkit-scrollbar-thumb:hover {
   background: #2f5177;
 }
+
+/* Ventanas: centradas si caben y con desplazamiento si no */
+[role='dialog'] {
+  overflow-y: auto;
+  align-items: safe center;
+}
+
+[role='dialog']:focus {
+  outline: none;
+}

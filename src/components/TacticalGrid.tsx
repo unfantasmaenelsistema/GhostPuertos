@@ -32,8 +32,7 @@ interface TacticalGridProps {
   revealAllAssets?: boolean;
   interactive?: boolean;
   shakeActive?: boolean;
-  lastShot?: Coordinate | null;
-  // Placement props (own grid)
+  lastShots?: Coordinate[];
   placementMode?: boolean;
   selectedAssetId?: AssetId | null;
   orientation?: Orientation;
@@ -41,8 +40,10 @@ interface TacticalGridProps {
   onPlaceAsset?: (assetId: AssetId, row: number, col: number, orientation?: Orientation) => void;
   onRotatePlacedAsset?: (assetId: AssetId) => void;
   onPickUpPlacedAsset?: (assetId: AssetId) => void;
+  /** Activo que se arrastra con el ratón y casilla de origen sobre la que está */
+  drag?: { assetId: AssetId; cell: Coordinate | null } | null;
+  onDragStartAsset?: (assetId: AssetId, grab: number, e: React.PointerEvent) => void;
   onToggleOrientation?: () => void;
-  // Defensive tool props (own grid)
   honeypotMode?: boolean;
   firewallMode?: boolean;
   honeypot?: DecoyTrap | null;
@@ -50,7 +51,6 @@ interface TacticalGridProps {
   idsAlertAssetId?: AssetId | null;
   onDeployHoneypot?: (row: number, col: number) => void;
   onDeployFirewall?: (row: number, col: number) => void;
-  // Combat & educational props (target grid)
   nmapMode?: boolean;
   nmapScans?: NmapScanResult[];
   salvoTargets?: Coordinate[];
@@ -69,7 +69,7 @@ export const TacticalGrid: React.FC<TacticalGridProps> = ({
   revealAllAssets = false,
   interactive = false,
   shakeActive = false,
-  lastShot = null,
+  lastShots = [],
   placementMode = false,
   selectedAssetId = null,
   orientation = 'H',
@@ -77,6 +77,8 @@ export const TacticalGrid: React.FC<TacticalGridProps> = ({
   onPlaceAsset,
   onRotatePlacedAsset,
   onPickUpPlacedAsset,
+  drag = null,
+  onDragStartAsset,
   onToggleOrientation,
   honeypotMode = false,
   firewallMode = false,
@@ -93,10 +95,12 @@ export const TacticalGrid: React.FC<TacticalGridProps> = ({
   onCellClick,
   onNmapScan,
 }) => {
-  const [hoverCell, setHoverCell] = useState<Coordinate | null>(null);
-  const [dragAssetId, setDragAssetId] = useState<AssetId | null>(null);
-
-  const activePlacementId = dragAssetId ?? selectedAssetId;
+  const [pointerCell, setHoverCell] = useState<Coordinate | null>(null);
+  // Una sola casilla entra en el orden del tabulador; por dentro se mueve con las flechas
+  const [cursor, setCursor] = useState<Coordinate>({ row: 0, col: 0 });
+  const hoverCell = drag ? drag.cell : pointerCell;
+  const activePlacementId = drag?.assetId ?? selectedAssetId;
+  const lastShotSet = useMemo(() => new Set(lastShots.map((s) => coordKey(s.row, s.col))), [lastShots]);
 
   const previewInfo = useMemo(() => {
     if (!placementMode || !activePlacementId || !hoverCell) return null;
@@ -157,28 +161,13 @@ export const TacticalGrid: React.FC<TacticalGridProps> = ({
     }
   };
 
-  const handleDragOver = (e: React.DragEvent, row: number, col: number) => {
-    if (!placementMode) return;
+  const handleKeyDown = (e: React.KeyboardEvent, row: number, col: number) => {
+    const step = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1] }[e.key];
+    if (!step) return;
     e.preventDefault();
-    e.dataTransfer.dropEffect = 'move';
-    const dragged = (e.dataTransfer.types.includes('text/asset-id')
-      ? dragAssetId
-      : activePlacementId) as AssetId | null;
-    if (dragged && !dragAssetId) {
-      setDragAssetId(dragged);
-    }
-    if (!hoverCell || hoverCell.row !== row || hoverCell.col !== col) {
-      setHoverCell({ row, col });
-    }
-  };
-
-  const handleDrop = (e: React.DragEvent, row: number, col: number) => {
-    if (!placementMode || !onPlaceAsset) return;
-    e.preventDefault();
-    const rawId = e.dataTransfer.getData('text/asset-id') || dragAssetId || selectedAssetId;
-    setDragAssetId(null);
-    if (!rawId) return;
-    onPlaceAsset(rawId as AssetId, row, col, orientation);
+    const next = { row: Math.min(GRID_SIZE - 1, Math.max(0, row + step[0])), col: Math.min(GRID_SIZE - 1, Math.max(0, col + step[1])) };
+    setCursor(next);
+    e.currentTarget.parentElement?.querySelector<HTMLElement>(`[data-cell="${next.row},${next.col}"]`)?.focus();
   };
 
   const handleCellAction = (row: number, col: number) => {
@@ -193,9 +182,9 @@ export const TacticalGrid: React.FC<TacticalGridProps> = ({
       const clickedAsset = assets.find((a) =>
         getAssetCells(a.row, a.col, a.size, a.orientation).some((c) => c.row === row && c.col === col)
       );
-      if (clickedAsset && onPickUpPlacedAsset) {
-        onPickUpPlacedAsset(clickedAsset.assetId);
-      }
+      if (clickedAsset) onPickUpPlacedAsset?.(clickedAsset.assetId);
+      // No cabe: quien coloca explica por qué
+      else if (selectedAssetId) onPlaceAsset?.(selectedAssetId, row, col, orientation);
       return;
     }
 
@@ -264,7 +253,6 @@ export const TacticalGrid: React.FC<TacticalGridProps> = ({
       className={`soc-case rounded-lg p-3 sm:p-4 flex flex-col gap-2.5 min-w-0 ${shakeActive ? 'board-sunk-shake' : ''}`}
       aria-label={title}
     >
-      {/* Board Header */}
       <div className="flex items-baseline justify-between gap-2 border-b border-slate-800/90 pb-2">
         <div className="min-w-0">
           <h2
@@ -272,38 +260,32 @@ export const TacticalGrid: React.FC<TacticalGridProps> = ({
           >
             {title}
           </h2>
-          <p className="text-xs text-slate-400 font-mono truncate">{subtitle}</p>
+          <p className="text-xs text-slate-300 truncate">{subtitle}</p>
         </div>
         <span className="text-[11px] font-mono tabular-nums text-slate-400 whitespace-nowrap shrink-0">
           {variant === 'own'
             ? firewallMode
-              ? 'ACL 2×2'
+              ? 'Elige zona 2×2'
               : honeypotMode
-                ? 'SEÑUELO 1×1'
+                ? 'Elige casilla libre'
                 : `${assets.filter((a) => !a.sunk).length}/${assets.length || 5} activos`
             : nmapMode
-              ? 'ESCANEO 2×2'
+              ? 'Elige zona 2×2'
               : showHeatmap
-                ? 'MAPA IA ACTIVO'
-                : `${Object.values(incomingShots).filter((s) => s === 'hit' || s === 'sunk').length}/17 brechas`}
+                ? 'Mapa de probabilidad'
+                : `${Object.values(incomingShots).filter((s) => s === 'hit' || s === 'sunk').length}/17 impactos`}
         </span>
       </div>
 
-      {/* 10x10 Coordinate Grid Frame */}
       <div
         className={`soc-grid-frame rounded-md p-1.5 sm:p-2 border ${borderTone} select-none`}
-        onMouseLeave={() => {
-          setHoverCell(null);
-          setDragAssetId(null);
-        }}
+        onMouseLeave={() => setHoverCell(null)}
       >
         <div className="grid grid-cols-[1.5rem_1fr] sm:grid-cols-[1.75rem_1fr] grid-rows-[1.4rem_1fr] sm:grid-rows-[1.6rem_1fr] gap-1">
-          {/* Corner Origin */}
           <div className="flex items-center justify-center text-[10px] font-mono text-slate-500">
             #
           </div>
 
-          {/* Column Headers 1..10 */}
           <div className="grid grid-cols-10">
             {COL_LABELS.map((colLabel, colIdx) => (
               <div
@@ -317,7 +299,6 @@ export const TacticalGrid: React.FC<TacticalGridProps> = ({
             ))}
           </div>
 
-          {/* Row Headers A..J */}
           <div className="grid grid-rows-10">
             {ROW_LABELS.map((rowLabel, rowIdx) => (
               <div
@@ -331,12 +312,10 @@ export const TacticalGrid: React.FC<TacticalGridProps> = ({
             ))}
           </div>
 
-          {/* Playable 10x10 Matrix */}
           <div
             className="relative aspect-square w-full overflow-hidden rounded-sm bg-[#050d17] border border-slate-800/90"
             data-testid={variant === 'own' ? 'own-grid' : 'target-grid'}
           >
-            {/* Subtle Radar Sweep */}
             <div className="pointer-events-none absolute inset-0 overflow-hidden" aria-hidden="true">
               {variant === 'target' ? (
                 <div className="radar-conic-sweep absolute -inset-[35%] rounded-full opacity-50" />
@@ -345,7 +324,6 @@ export const TacticalGrid: React.FC<TacticalGridProps> = ({
               )}
             </div>
 
-            {/* Base 100 Cell Buttons */}
             <div className="relative z-10 grid grid-cols-10 grid-rows-10 w-full h-full">
               {Array.from({ length: GRID_SIZE * GRID_SIZE }).map((_, idx) => {
                 const row = Math.floor(idx / GRID_SIZE);
@@ -354,7 +332,7 @@ export const TacticalGrid: React.FC<TacticalGridProps> = ({
                 const state = ((incomingShots[key] as CellState | undefined) ?? 'empty') as CellState;
                 const isPreview = previewInfo?.cellSet.has(key) ?? false;
                 const isSalvoSelected = salvoSet.has(key);
-                const isLastShot = lastShot?.row === row && lastShot?.col === col;
+                const isLastShot = lastShotSet.has(key);
                 const isNmapPreview =
                   nmapHoverOrigin !== null &&
                   row >= nmapHoverOrigin.row &&
@@ -424,17 +402,18 @@ export const TacticalGrid: React.FC<TacticalGridProps> = ({
                 const labelCoord = formatCoord(row, col);
                 const stateText =
                   state === 'miss'
-                    ? 'Agua'
+                    ? 'sin respuesta'
                     : state === 'hit'
-                      ? 'Impacto'
+                      ? 'impacto'
                       : state === 'sunk'
-                        ? 'Servicio caído'
+                        ? 'servicio caído'
                         : state === 'decoy'
-                          ? 'Señuelo activado'
+                          ? 'señuelo activado'
                           : isSalvoSelected
-                            ? 'Objetivo en ráfaga'
-                            : 'Sin escanear';
+                            ? 'elegida para la ráfaga'
+                            : 'sin probar';
 
+                const placed = variant === 'own' || revealAllAssets ? findAssetAtCell(assets, row, col) : null;
                 const heatStyle =
                   !isNmapPreview && !isSalvoSelected && state === 'empty'
                     ? getHeatmapStyle(weight)
@@ -446,20 +425,28 @@ export const TacticalGrid: React.FC<TacticalGridProps> = ({
                     type="button"
                     data-testid={`${variant}-cell-${labelCoord}`}
                     data-state={state}
-                    aria-label={`${variant === 'own' ? 'Red propia' : 'Red objetivo'} ${labelCoord} — ${stateText}${weight > 0 ? ` (probabilidad ${Math.round(weight)})` : ''}`}
-                    disabled={isDisabled}
+                    aria-label={`${variant === 'own' ? 'Red propia' : 'Red objetivo'} ${labelCoord} — ${placed ? `${getAssetDefinition(placed.assetId).name}, ` : ''}${stateText}${weight > 0 ? ` (peso ${Math.round(weight)})` : ''}`}
+                    data-cell={key}
+                    aria-disabled={isDisabled}
+                    tabIndex={cursor.row === row && cursor.col === col ? 0 : -1}
                     onMouseEnter={() => setHoverCell({ row, col })}
-                    onFocus={() => setHoverCell({ row, col })}
+                    onFocus={() => {
+                      setCursor({ row, col });
+                      setHoverCell({ row, col });
+                    }}
+                    onKeyDown={(e) => handleKeyDown(e, row, col)}
                     onContextMenu={(e) => handleCellContextMenu(e, row, col)}
-                    onDragOver={(e) => handleDragOver(e, row, col)}
-                    onDrop={(e) => handleDrop(e, row, col)}
-                    onClick={() => handleCellAction(row, col)}
+                    onPointerDown={(e) => {
+                      if (!placementMode || e.pointerType !== 'mouse' || e.button !== 0) return;
+                      const asset = findAssetAtCell(assets, row, col);
+                      if (asset) onDragStartAsset?.(asset.assetId, asset.orientation === 'H' ? col - asset.col : row - asset.row, e);
+                    }}
+                    onClick={() => !isDisabled && handleCellAction(row, col)}
                     style={heatStyle}
                     className={`relative border-[0.5px] border-slate-700/45 transition-colors duration-100 flex items-center justify-center focus-visible:z-30 ${bgClass} ${
                       isDisabled ? 'cursor-default' : nmapMode || isOwnToolActive ? 'cursor-crosshair' : 'cursor-pointer'
                     }`}
                   >
-                    {/* Heatmap value readout */}
                     {showHeatmap && variant === 'target' && state === 'empty' && weight > 0 && (
                       <span
                         className={`pointer-events-none font-mono text-[9px] sm:text-[10px] leading-none tabular-nums ${
@@ -471,7 +458,6 @@ export const TacticalGrid: React.FC<TacticalGridProps> = ({
                       </span>
                     )}
 
-                    {/* Peak probability tick */}
                     {isPeakWeight && !isNmapPreview && (
                       <span
                         className="pointer-events-none absolute inset-0 border border-rose-300/70"
@@ -479,7 +465,6 @@ export const TacticalGrid: React.FC<TacticalGridProps> = ({
                       />
                     )}
 
-                    {/* Last Shot Highlight Ring */}
                     {isLastShot && state !== 'empty' && (
                       <span
                         className="pointer-events-none absolute inset-0 border border-cyan-300/80 z-30"
@@ -487,7 +472,6 @@ export const TacticalGrid: React.FC<TacticalGridProps> = ({
                       />
                     )}
 
-                    {/* Salvo Lock Crosshair */}
                     {isSalvoSelected && state === 'empty' && (
                       <span
                         className="pointer-events-none absolute inset-1 border border-amber-400 rounded-xs flex items-center justify-center z-20"
@@ -501,7 +485,6 @@ export const TacticalGrid: React.FC<TacticalGridProps> = ({
               })}
             </div>
 
-            {/* Layer 2: Placed / Revealed / Sunk Asset SVG Silhouettes */}
             <div className="pointer-events-none absolute inset-0 z-15">
               {visibleAssets.map((asset) => {
                 const isSunk = asset.sunk;
@@ -515,24 +498,13 @@ export const TacticalGrid: React.FC<TacticalGridProps> = ({
                 return (
                   <div
                     key={asset.assetId}
-                    draggable={placementMode && variant === 'own'}
-                    onDragStart={(e) => {
-                      if (!placementMode || variant !== 'own') return;
-                      e.dataTransfer.setData('text/asset-id', asset.assetId);
-                      e.dataTransfer.effectAllowed = 'move';
-                      setDragAssetId(asset.assetId);
-                    }}
-                    onDragEnd={() => setDragAssetId(null)}
                     style={{
                       left: `${leftPct}%`,
                       top: `${topPct}%`,
                       width: `${widthPct}%`,
                       height: `${heightPct}%`,
                     }}
-                    className={`absolute p-[2px] transition-opacity duration-200 ${
-                      placementMode && variant === 'own' ? 'pointer-events-auto cursor-grab active:cursor-grabbing' : ''
-                    } ${dragAssetId === asset.assetId ? 'opacity-40' : 'opacity-100'}`}
-                    title={getAssetDefinition(asset.assetId).name}
+                    className={`absolute p-[2px] transition-opacity duration-200 ${drag?.assetId === asset.assetId || (placementMode && selectedAssetId === asset.assetId) ? 'opacity-50' : 'opacity-100'}`}
                   >
                     <div
                       className={`relative w-full h-full rounded-[3px] ${
@@ -565,7 +537,6 @@ export const TacticalGrid: React.FC<TacticalGridProps> = ({
               })}
             </div>
 
-            {/* Layer 3: Persistent Overlays (Nmap on target, Firewall ACL & Honeypot on own) */}
             {variant === 'target' && nmapScans.length > 0 && (
               <div className="pointer-events-none absolute inset-0 z-18">
                 {nmapScans.map((scan) => {
@@ -587,13 +558,13 @@ export const TacticalGrid: React.FC<TacticalGridProps> = ({
                       }`}
                     >
                       <span
-                        className={`font-mono text-[9px] leading-none font-bold px-1 py-0.5 rounded-[2px] ${
+                        className={`font-mono text-[11px] leading-none font-bold px-1 py-0.5 rounded-[2px] ${
                           found
                             ? 'bg-amber-500 text-slate-950'
                             : 'bg-slate-900/90 text-cyan-300 border border-cyan-500/40'
                         }`}
                       >
-                        {found ? `NMAP:${scan.detectedCells}` : 'LIMPIO'}
+                        {found ? scan.detectedCells : '0'}
                       </span>
                     </div>
                   );
@@ -613,8 +584,8 @@ export const TacticalGrid: React.FC<TacticalGridProps> = ({
                   }}
                   className="absolute border-2 border-cyan-300 bg-cyan-400/15 rounded-[3px] flex items-start justify-end p-0.5"
                 >
-                  <span className="font-mono text-[9px] leading-none font-bold px-1 py-0.5 rounded-[2px] bg-cyan-400 text-slate-950">
-                    ACL:{firewallZone.remainingTurns}T
+                  <span className="font-mono text-[11px] leading-none font-bold px-1 py-0.5 rounded-[2px] bg-cyan-400 text-slate-950">
+                    {firewallZone.remainingTurns} t.
                   </span>
                 </div>
               </div>
@@ -639,14 +610,13 @@ export const TacticalGrid: React.FC<TacticalGridProps> = ({
               </div>
             )}
 
-            {/* Layer 4: Classic Board Pegs / Pins (Miss / Hit / Sunk / Decoy markers) */}
             <div className="pointer-events-none absolute inset-0 z-20 grid grid-cols-10 grid-rows-10">
               {Array.from({ length: GRID_SIZE * GRID_SIZE }).map((_, idx) => {
                 const row = Math.floor(idx / GRID_SIZE);
                 const col = idx % GRID_SIZE;
                 const key = coordKey(row, col);
                 const state = incomingShots[key];
-                const isLastShot = lastShot?.row === row && lastShot?.col === col;
+                const isLastShot = lastShotSet.has(key);
 
                 if (!state) return <div key={key} />;
 
@@ -695,8 +665,7 @@ export const TacticalGrid: React.FC<TacticalGridProps> = ({
         </div>
       </div>
 
-      {/* Quiet Inline Legend */}
-      <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1 text-[11px] font-mono text-slate-400">
+      <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1 text-xs text-slate-300">
         {placementMode ? (
           <>
             <span className="inline-flex items-center gap-1.5">
@@ -707,7 +676,7 @@ export const TacticalGrid: React.FC<TacticalGridProps> = ({
               <span className="w-2 h-2 rounded-xs bg-rose-400/80" />
               Inválido
             </span>
-            <span className="text-slate-500">Tecla R o clic derecho: rotar</span>
+            
           </>
         ) : showHeatmap && variant === 'target' ? (
           <>
@@ -721,18 +690,18 @@ export const TacticalGrid: React.FC<TacticalGridProps> = ({
             </span>
             <span className="inline-flex items-center gap-1.5">
               <span className="w-2.5 h-2 rounded-[2px] bg-rose-500/65 border border-rose-300/70" />
-              Alta prob. (APT)
+              Alta
             </span>
           </>
         ) : (
           <>
             <span className="inline-flex items-center gap-1.5">
               <span className="w-2 h-2 rounded-full bg-slate-300/70 border border-slate-500" />
-              Timeout
+              Sin respuesta
             </span>
             <span className="inline-flex items-center gap-1.5">
               <span className="w-2 h-2 rounded-full bg-rose-500 border border-rose-200" />
-              Brecha
+              Impacto
             </span>
             <span className="inline-flex items-center gap-1.5">
               <span className="w-2.5 h-2.5 rounded-[2px] border border-orange-500 bg-orange-950/70" />
