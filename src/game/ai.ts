@@ -94,8 +94,8 @@ function getOrthogonalCandidates(
 }
 
 /**
- * Computes a real-time probability density map across the 10x10 board based on
- * all remaining unsunk enemy asset sizes, known misses/sunk buffers, and active hits.
+ * Peso de cada casilla: de cuántas maneras caben ahí los activos que quedan,
+ * contando los fallos, los activos caídos y los impactos sin rematar.
  */
 export function computeProbabilityMap(
   defender: PlayerState,
@@ -175,9 +175,7 @@ function pickRandom<T>(items: T[], rng: () => number): T {
   return items[Math.floor(rng() * items.length)];
 }
 
-/**
- * Selects `count` distinct unshot coordinates for the CPU turn according to difficulty.
- */
+/** Elige las casillas a las que dispara la CPU según su nivel */
 export function selectAiShots(
   difficulty: AiDifficulty,
   defender: PlayerState,
